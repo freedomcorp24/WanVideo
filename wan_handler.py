@@ -95,51 +95,72 @@ print("Pipeline ready. MoE second expert: %s" % IS_MOE, flush=True)
 SPEED_DIR = "/models/loras/speed"
 NSFW_DIR = "/models/loras/nsfw"
 
+# BOTH lora families ship as a HIGH/LOW PAIR, one per expert. The build log
+# listing confirmed it for both:
+#     wan2.2_t2v_A14b_{high,low}_noise_lora_rank64_lightx2v_4step_1217
+#     NSFW-22-{H,L}-e8
+# So each family gets two slots. Loading one file into both experts would put
+# the high-noise weights into the low-noise transformer -- output, not an error,
+# which is the kind of wrong that never gets noticed.
 L_SPEED_HIGH = os.environ.get("WAN_LORA_SPEED_HIGH", "").strip()
 L_SPEED_LOW = os.environ.get("WAN_LORA_SPEED_LOW", "").strip()
-L_NSFW = os.environ.get("WAN_LORA_NSFW", "").strip()
+L_NSFW_HIGH = os.environ.get("WAN_LORA_NSFW_HIGH", "").strip()
+L_NSFW_LOW = os.environ.get("WAN_LORA_NSFW_LOW", "").strip()
 
 SPEED_SCALE_HIGH = float(os.environ.get("WAN_SPEED_SCALE_HIGH", "0.7"))
 SPEED_SCALE_LOW = float(os.environ.get("WAN_SPEED_SCALE_LOW", "1.0"))
-NSFW_SCALE = float(os.environ.get("WAN_NSFW_SCALE", "1.0"))
+NSFW_SCALE_HIGH = float(os.environ.get("WAN_NSFW_SCALE_HIGH", "1.0"))
+NSFW_SCALE_LOW = float(os.environ.get("WAN_NSFW_SCALE_LOW", "1.0"))
 
 _loaded = []
 
 
-def _load_lora(directory, filename, adapter, into_second):
-    """Load one LoRA. Returns True on success. NEVER raises - a worker that
-    generates a slightly wrong video beats a worker that 500s every request."""
+def _load_lora(directory, filename, adapter, expert):
+    """Load ONE lora file into ONE expert.
+
+    expert="high" -> `transformer`     (early steps; sets MOTION and most content)
+    expert="low"  -> `transformer_2`   (late steps; sets DETAIL and finish)
+
+    NEVER raises - a worker that generates a slightly wrong video beats a worker
+    that 500s every request. A missing file is logged loudly and skipped."""
     if not filename:
         return False
     path = os.path.join(directory, filename)
     if not os.path.isfile(path):
         print("LORA MISSING: %s - skipping (check the build log listing)" % path, flush=True)
         return False
+    if expert == "low" and not IS_MOE:
+        print("LORA SKIPPED %s: no transformer_2 on this pipeline" % filename, flush=True)
+        return False
     try:
-        pipe.load_lora_weights(path, adapter_name=adapter)
-        if into_second and IS_MOE:
+        if expert == "low":
             pipe.load_lora_weights(path, adapter_name=adapter, load_into_transformer_2=True)
-        print("LORA loaded: %s -> %s (transformer_2=%s)" % (filename, adapter, into_second and IS_MOE), flush=True)
+        else:
+            pipe.load_lora_weights(path, adapter_name=adapter)
+        print("LORA loaded: %s -> %s (expert=%s)" % (filename, adapter, expert), flush=True)
         return True
     except Exception as e:
         print("LORA FAILED %s: %s" % (filename, e), flush=True)
         return False
 
 
-if _load_lora(SPEED_DIR, L_SPEED_HIGH, "speed_high", False):
+if _load_lora(SPEED_DIR, L_SPEED_HIGH, "speed_high", "high"):
     _loaded.append(("speed_high", SPEED_SCALE_HIGH))
-if _load_lora(SPEED_DIR, L_SPEED_LOW, "speed_low", True):
+if _load_lora(SPEED_DIR, L_SPEED_LOW, "speed_low", "low"):
     _loaded.append(("speed_low", SPEED_SCALE_LOW))
-if _load_lora(NSFW_DIR, L_NSFW, "nsfw", True):
-    _loaded.append(("nsfw", NSFW_SCALE))
+if _load_lora(NSFW_DIR, L_NSFW_HIGH, "nsfw_high", "high"):
+    _loaded.append(("nsfw_high", NSFW_SCALE_HIGH))
+if _load_lora(NSFW_DIR, L_NSFW_LOW, "nsfw_low", "low"):
+    _loaded.append(("nsfw_low", NSFW_SCALE_LOW))
 
 DISTILLED = any(n.startswith("speed") for n, _ in _loaded)
 if _loaded:
     pipe.set_adapters([n for n, _ in _loaded], adapter_weights=[w for _, w in _loaded])
     print("Adapters active: %s" % _loaded, flush=True)
 else:
-    print("NO LoRAs active - running the base model. Set WAN_LORA_* to the names "
-          "printed in the build log, or expect ~40 steps to be needed.", flush=True)
+    print("NO LoRAs active - running the base model. Set WAN_LORA_SPEED_HIGH/_LOW "
+          "and WAN_LORA_NSFW_HIGH/_LOW to names from the build log listing, or "
+          "expect ~40 steps to be needed.", flush=True)
 
 # Presets. Env so they can be retuned after measuring real output, with an
 # endpoint restart instead of a rebuild.
