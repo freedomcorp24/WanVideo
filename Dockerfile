@@ -51,13 +51,44 @@ RUN python3 -c "import torch,diffusers,transformers,peft,imageio_ffmpeg; print('
 # ---------------------------------------------------------------------------
 ENV HF_HUB_ENABLE_HF_TRANSFER=1
 ENV MODEL_REPO=Wan-AI/Wan2.2-T2V-A14B-Diffusers
+ENV BF16_REPO=ai-toolkit/Wan2.2-T2V-A14B-Diffusers-bf16
 
+# TWO-PART DOWNLOAD, AND THE REASON IS MEASURED, NOT PREFERENCE.
+#
+# The official repo ships the transformers in fp32. Baked whole it came to
+# 118 GB, and RunPod's builder failed to export an image that size TWICE
+# (2026-08-08, builds a195523c and aff1eed4): every layer built fine in ~4
+# minutes, then "exporting layers" ran for over an hour and never finished.
+# The build was never the problem; the export was.
+#
+# We load as bfloat16 anyway (see the handler), so half of those bytes are
+# thrown away the moment the pipeline is constructed. Shipping them is pure
+# cost -- image size, export time, cold-start read.
+#
+# So: take everything EXCEPT the transformers from the official repo (that is
+# model_index.json, the UMT5 text encoder, the VAE, tokenizer and scheduler),
+# then drop the bf16 transformers on top into the SAME directory. The result is
+# a complete, normal diffusers repo that from_pretrained reads without any
+# special casing -- the bf16 repo alone cannot be used, it has ONLY
+# transformer/ and transformer_2/ and no model_index.json.
+#
+# The du -sh after each step prints the real numbers. If the total is still too
+# large to export, the next lever is the text encoder, not the transformers.
 RUN python3 -c "\
 import os; from huggingface_hub import snapshot_download; \
 p = snapshot_download(os.environ['MODEL_REPO'], \
         local_dir='/models/wan', \
-        allow_patterns=['*.json','*.txt','*.model','*.safetensors']); \
-print('BAKED', p)" && du -sh /models/wan
+        allow_patterns=['*.json','*.txt','*.model','*.safetensors'], \
+        ignore_patterns=['transformer/*','transformer_2/*']); \
+print('BAKED base (no transformers)', p)" && du -sh /models/wan
+
+RUN python3 -c "\
+import os; from huggingface_hub import snapshot_download; \
+p = snapshot_download(os.environ['BF16_REPO'], \
+        local_dir='/models/wan', \
+        allow_patterns=['transformer/*','transformer_2/*']); \
+print('BAKED bf16 transformers', p)" \
+    && echo '--- component sizes ---' && du -sh /models/wan/* && du -sh /models/wan
 
 # ---------------------------------------------------------------------------
 # LoRAs: SPEED (distill) and CONTENT (nsfw). Baked, but SELECTED AT RUNTIME by
