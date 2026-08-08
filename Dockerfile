@@ -98,11 +98,38 @@ print('SPEED', snapshot_download('lightx2v/Wan2.2-Distill-Loras', local_dir='/mo
     && echo '--- AVAILABLE SPEED LORAS (set WAN_LORA_SPEED_HIGH/_LOW to one of these) ---' \
     && ls -la /models/loras/speed && du -sh /models/loras/speed
 
+# NSFW LoRA — DR34ML4Y AIO, T2V pair only.
+#
+# WHY THIS REPO AND NOT THE PREVIOUS ONE. The build used to bake
+# lopi999/Wan2.2-I2V_General-NSFW-LoRA. Read the name: **I2V**. It is trained to
+# animate a still image you hand it, and this endpoint is TEXT-to-video. The
+# author has no T2V variant of that LoRA — checked, 7 repos, none. So the model
+# was being steered by weights trained for a different task, which is the most
+# likely reason prompts did not land and output came back malformed.
+#
+# DR34ML4Y ships a real T2V pair. Confirmed from CivitAI's own API (model 1811313),
+# where each version declares its base model explicitly rather than by filename:
+#     DR34ML4Y_T2V_14B_HIGH_v2   base: Wan Video 2.2 T2V-A14B
+#     DR34ML4Y_T2V_14B_LOW_v2    base: Wan Video 2.2 T2V-A14B
+# Author on v2: "post training improvements ... turned T2V 14b from silver to gold."
+#
+# NOTE THE FILENAMES DIFFER BETWEEN THE TWO HOSTS. CivitAI calls them
+# T2V_14b_HighNoise_v2.safetensors; the HF mirror renames them to
+# DR34ML4Y_T2V_14B_HIGH_V2.safetensors. We pull from HF, so the HF names are the
+# ones that go in WAN_LORA_NSFW_HIGH / _LOW.
+#
+# allow_patterns is narrowed to the two T2V files on purpose: the repo also holds
+# I2V and 5B TI2V weights, and baking nine files to use two is dead image size —
+# and, worse, leaves the wrong-mode files sitting there for someone to point an
+# env var at by mistake.
 RUN python3 -c "\
 from huggingface_hub import snapshot_download; \
-print('NSFW', snapshot_download('lopi999/Wan2.2-I2V_General-NSFW-LoRA', local_dir='/models/loras/nsfw', allow_patterns=['*.safetensors']))" \
-    && echo '--- AVAILABLE NSFW LORAS (set WAN_LORA_NSFW to one of these) ---' \
-    && ls -la /models/loras/nsfw && du -sh /models/loras/nsfw
+print('NSFW', snapshot_download('lopi999/Wan2.2-DR34ML4Y-AIO_NSFW-LoRA', local_dir='/models/loras/nsfw', allow_patterns=['DR34ML4Y_T2V_14B_*_V2.safetensors']))" \
+    && echo '--- AVAILABLE NSFW LORAS (set WAN_LORA_NSFW_HIGH/_LOW to one of these) ---' \
+    && ls -la /models/loras/nsfw && du -sh /models/loras/nsfw \
+    && test -f /models/loras/nsfw/DR34ML4Y_T2V_14B_HIGH_V2.safetensors \
+    && test -f /models/loras/nsfw/DR34ML4Y_T2V_14B_LOW_V2.safetensors \
+    && echo 'NSFW T2V PAIR OK'
 
 # NO BUILD-TIME PIPELINE PROOF. The image contains no model weights, so there
 # is nothing to load. That check has to move to the first cold start; the
