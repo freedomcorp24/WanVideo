@@ -51,45 +51,32 @@ RUN python3 -c "import torch,diffusers,transformers,peft,imageio_ffmpeg; print('
 # ---------------------------------------------------------------------------
 ENV HF_HUB_ENABLE_HF_TRANSFER=1
 ENV MODEL_REPO=Wan-AI/Wan2.2-T2V-A14B-Diffusers
-ENV BF16_REPO=ai-toolkit/Wan2.2-T2V-A14B-Diffusers-bf16
 
-# TWO-PART DOWNLOAD, AND THE REASON IS MEASURED, NOT PREFERENCE.
+# THE MODEL IS **NOT** BAKED. THIS IS THE OPPOSITE OF THE IMAGE WORKERS, AND IT
+# IS DELIBERATE. Read this before "fixing" it back.
 #
-# The official repo ships the transformers in fp32. Baked whole it came to
-# 118 GB, and RunPod's builder failed to export an image that size TWICE
-# (2026-08-08, builds a195523c and aff1eed4): every layer built fine in ~4
-# minutes, then "exporting layers" ran for over an hour and never finished.
-# The build was never the problem; the export was.
+# RunPod's GitHub builder documents a HARD CAP: "Docker images cannot exceed
+# 80 GB", plus a 30-minute limit on the docker build step. Baking this model
+# produced a 118 GB image. There is no pre-flight size check -- the build
+# succeeds, then hangs forever at "#17 exporting to oci image format" and
+# eventually reports "Build Failed" with no reason, because RunPod exposes no
+# build-error API at all. Three builds were lost to this on 2026-08-08.
 #
-# We load as bfloat16 anyway (see the handler), so half of those bytes are
-# thrown away the moment the pipeline is constructed. Shipping them is pure
-# cost -- image size, export time, cold-start read.
+# Halving it to bf16 (~60 GB) did not save it either: BuildKit writes layer
+# blobs to the SAME builder disk, so peak usage is roughly 2-2.5x the tree size.
+# The third build died at "#7 extracting" -- while unpacking the CUDA BASE
+# IMAGE, before downloading a single weight -- which is what builder disk
+# exhaustion looks like.
 #
-# So: take everything EXCEPT the transformers from the official repo (that is
-# model_index.json, the UMT5 text encoder, the VAE, tokenizer and scheduler),
-# then drop the bf16 transformers on top into the SAME directory. The result is
-# a complete, normal diffusers repo that from_pretrained reads without any
-# special casing -- the bf16 repo alone cannot be used, it has ONLY
-# transformer/ and transformer_2/ and no model_index.json.
+# So instead we use RunPod's CACHED MODELS feature: set the endpoint's "Model"
+# field to $MODEL_REPO and RunPod pre-downloads it onto the host at
+#     /runpod-volume/huggingface-cache/hub/models--Wan-AI--Wan2.2-T2V-A14B-Diffusers/snapshots/<hash>/
+# The handler's tier-2 probe already resolves exactly that path. RunPod does not
+# charge for the download, and if no cached host is free it delays the worker
+# rather than billing you to wait.
 #
-# The du -sh after each step prints the real numbers. If the total is still too
-# large to export, the next lever is the text encoder, not the transformers.
-RUN python3 -c "\
-import os; from huggingface_hub import snapshot_download; \
-p = snapshot_download(os.environ['MODEL_REPO'], \
-        local_dir='/models/wan', \
-        allow_patterns=['*.json','*.txt','*.model','*.safetensors'], \
-        ignore_patterns=['transformer/*','transformer_2/*']); \
-print('BAKED base (no transformers)', p)" && du -sh /models/wan
-
-RUN python3 -c "\
-import os; from huggingface_hub import snapshot_download; \
-p = snapshot_download(os.environ['BF16_REPO'], \
-        local_dir='/models/wan', \
-        allow_patterns=['transformer/*','transformer_2/*']); \
-print('BAKED bf16 transformers', p)" \
-    && echo '--- component sizes ---' && du -sh /models/wan/* && du -sh /models/wan
-
+# The LoRAs ARE still baked: 3.7 GB total, nowhere near any limit, and keeping
+# them in the image means one less thing that has to be present at runtime.
 # ---------------------------------------------------------------------------
 # LoRAs: SPEED (distill) and CONTENT (nsfw). Baked, but SELECTED AT RUNTIME by
 # filename via env, because:
@@ -117,14 +104,9 @@ print('NSFW', snapshot_download('lopi999/Wan2.2-I2V_General-NSFW-LoRA', local_di
     && echo '--- AVAILABLE NSFW LORAS (set WAN_LORA_NSFW to one of these) ---' \
     && ls -la /models/loras/nsfw && du -sh /models/loras/nsfw
 
-# PROVE THE PIPELINE LOADS AT BUILD TIME, NOT ON A COLD WORKER AT 2AM.
-# Same rule as the Lustify worker. Built on CPU with low_cpu_mem_usage so the
-# builder does not need 80GB of RAM; this checks the repo layout and the
-# safetensors filter, which is what actually breaks.
-RUN python3 -c "\
-import torch; from diffusers import WanPipeline; \
-p = WanPipeline.from_pretrained('/models/wan', torch_dtype=torch.bfloat16, low_cpu_mem_usage=True); \
-print('PIPELINE LOADS OK  MoE second expert present:', getattr(p,'transformer_2',None) is not None)"
-
+# NO BUILD-TIME PIPELINE PROOF. The image contains no model weights, so there
+# is nothing to load. That check has to move to the first cold start; the
+# handler logs which of the three weight sources it resolved, and a failure
+# there names the path it tried.
 COPY wan_handler.py /handler.py
 CMD ["python3", "-u", "/handler.py"]
